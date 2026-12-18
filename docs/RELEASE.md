@@ -40,7 +40,7 @@ Set all seven secrets together. Once signed builds are published, keep signing f
 
 ```powershell
 $tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
-git tag -a $tag
+git tag -a --cleanup=verbatim $tag
 git push origin $tag
 ```
 
