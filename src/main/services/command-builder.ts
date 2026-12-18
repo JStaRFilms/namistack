@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { promises as fs } from 'fs';
+import { existsSync, promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import type {
@@ -9,17 +9,21 @@ import type {
   SelectedFlag,
   WorkflowState
 } from '../../shared/types';
+import { audioFormats, isAudioFormat } from '../../shared/types';
 import { emptyCommandPreview } from '../../shared/defaults';
+import { prepareSplit, splitValidation, type SplitOutput } from './split';
 
 type CleanupTarget =
   | { kind: 'file'; target: string }
+  | { kind: 'directory'; target: string }
   | { kind: 'prefix'; target: string };
 
 export type PreparedExecution = {
   preview: CommandPreview;
   steps: CommandStep[];
   cleanup: CleanupTarget[];
-  totalDurationSec: number;
+  finishingSteps: Map<number, string>;
+  splitOutputs?: Map<number, SplitOutput>;
 };
 
 type StepBuildResult = {
@@ -28,12 +32,8 @@ type StepBuildResult = {
   cleanup: CleanupTarget[];
 };
 
-const quote = (value: string) => {
-  if (!value) return '""';
-  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
-};
-
-const selectedInputClips = (clips: ClipMeta[]) => clips.filter((clip) => !clip.error);
+const quote = (value: string) => "'" + value.replace(/['\u2018-\u201B]/g, '$&$&') + "'";
+const pathKey = (value: string) => path.resolve(value).toLowerCase();
 
 const appendFlags = (args: string[], flags: SelectedFlag[]) => {
   for (const flag of flags) {
@@ -45,46 +45,44 @@ const appendFlags = (args: string[], flags: SelectedFlag[]) => {
   }
 };
 
-const resolveExtension = (state: WorkflowState) => {
-  switch (state.action) {
-    case 'shrink':
-      return state.shrink.container;
-    case 'convert':
-      return state.convert.container;
-    case 'merge':
-      return state.merge.container;
+const resolveOutputPath = (
+  state: WorkflowState, clip: ClipMeta, reserved: Set<string>, extension: string, defaultSuffix: string
+) => {
+  const directory = state.outputDirectory.trim() || path.dirname(clip.path);
+  const name = state.outputName.trim() || `${path.parse(clip.name).name}-${defaultSuffix}`;
+  const stem = name.toLowerCase().endsWith(`.${extension}`) ? name.slice(0, -extension.length - 1) : name;
+  let output = path.resolve(directory, `${stem}.${extension}`);
+  let suffix = 2;
+
+  while (reserved.has(pathKey(output)) || existsSync(output)) {
+    output = path.resolve(directory, `${stem}-${suffix++}.${extension}`);
   }
-};
 
-const buildDefaultName = (state: WorkflowState, clips: ClipMeta[]) => {
-  const base = clips[0]?.name.replace(/\.[^.]+$/, '') || 'output';
-  switch (state.action) {
-    case 'shrink':
-      return `${base}-shrunk`;
-    case 'convert':
-      return `${base}-converted`;
-    case 'merge':
-      return `${base}-merged`;
-  }
-};
-
-const resolveOutputPath = (state: WorkflowState, clips: ClipMeta[]) => {
-  const fallbackDirectory =
-    state.outputDirectory || (clips[0] ? path.dirname(clips[0].path) : '');
-  const extension = resolveExtension(state);
-  const explicitName = state.outputName.trim() || buildDefaultName(state, clips);
-  const fileName = explicitName.endsWith(`.${extension}`) ? explicitName : `${explicitName}.${extension}`;
-
-  return fallbackDirectory ? path.join(fallbackDirectory, fileName) : null;
+  reserved.add(pathKey(output));
+  return output;
 };
 
 const totalDuration = (clips: ClipMeta[]) =>
   clips.reduce((total, clip) => total + (clip.durationSec ?? 0), 0);
 
-const buildDisplay = (executable: string, steps: CommandStep[]) =>
-  steps
-    .map((step) => [quote(executable), ...step.args.map(quote)].join(' '))
-    .join('\n\n');
+const buildDisplay = (executable: string, steps: CommandStep[], setup = '', cleanup: CleanupTarget[] = []) => {
+  const commands = steps.map((step) =>
+    `  & ${[executable, ...step.args].map(quote).join(' ')}
+  if ($LASTEXITCODE -ne 0) { throw 'FFmpeg failed.' }`
+  );
+  const removal = cleanup.map(({ kind, target }) => kind === 'file'
+    ? `  Remove-Item -LiteralPath ${quote(target)} -ErrorAction SilentlyContinue`
+    : `  Get-ChildItem -LiteralPath ${quote(path.dirname(target))} -Filter ${quote(path.basename(target) + '*')} | Remove-Item`
+  );
+  return [
+    setup,
+    removal.length ? 'try {' : '',
+    ...commands,
+    removal.length ? '} finally {' : '',
+    ...removal,
+    removal.length ? '}' : ''
+  ].filter(Boolean).join('\n');
+};
 
 const shrinkBitrate = (durationSec: number, targetSizeMb: number, audioBitrateKbps: number) => {
   const targetKilobits = targetSizeMb * 8192;
@@ -93,11 +91,12 @@ const shrinkBitrate = (durationSec: number, targetSizeMb: number, audioBitrateKb
   return Math.max(videoKbps, 150);
 };
 
+const vp9SpeedArgs = ['-cpu-used', '4', '-row-mt', '1'];
+
 const shrinkSteps = (
   state: WorkflowState,
   input: ClipMeta,
-  outputPath: string,
-  previewMode: boolean
+  outputPath: string
 ): StepBuildResult => {
   const warnings: string[] = [];
   const durationSec = input.durationSec ?? 0;
@@ -110,11 +109,11 @@ const shrinkSteps = (
     warnings.push('Very small targets can look poor or fail on longer clips.');
   }
 
-  const videoBitrate = shrinkBitrate(durationSec || 1, state.shrink.targetSizeMb, state.shrink.audioBitrateKbps);
-  const baseArgs = [
-    '-y',
+  const videoBitrate = shrinkBitrate(durationSec || 1, state.shrink.targetSizeMb, input.audioCodec ? state.shrink.audioBitrateKbps : 0);
+  const videoArgs = [
     '-i',
     input.path,
+    '-map', '0:V:0',
     '-c:v',
     state.shrink.videoCodec,
     '-b:v',
@@ -123,8 +122,12 @@ const shrinkSteps = (
     `${videoBitrate}k`,
     '-bufsize',
     `${videoBitrate * 2}k`,
+    ...(state.shrink.videoCodec === 'libvpx-vp9' ? vp9SpeedArgs : [])
+  ];
+  const baseArgs = [
+    '-n', ...videoArgs, '-map', '0:a:0?',
     '-c:a',
-    state.shrink.audioCodec,
+    state.shrink.container === 'webm' ? 'libopus' : state.shrink.audioCodec,
     '-b:a',
     `${state.shrink.audioBitrateKbps}k`
   ];
@@ -136,17 +139,17 @@ const shrinkSteps = (
 
     return {
       warnings,
-      steps: [{ label: 'encode', args }],
-      cleanup: [] as CleanupTarget[]
+      steps: [{ label: input.name, args, durationSec }],
+      cleanup: []
     };
   }
 
-  const passLogBase = previewMode
-    ? '<ffmpegui-passlog>'
-    : path.join(os.tmpdir(), `ffmpegui-pass-${randomUUID()}`);
+  const passLogBase = path.join(os.tmpdir(), `namistack-pass-${randomUUID()}`);
   const nullSink = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
-  const firstPass = [...baseArgs, '-pass', '1', '-passlogfile', passLogBase, '-an', '-f', 'null', nullSink];
+  const firstPass = ['-y', ...videoArgs, '-pass', '1', '-passlogfile', passLogBase];
+  appendFlags(firstPass, state.flags);
+  firstPass.push('-an', '-f', 'null', nullSink);
   const secondPass = [...baseArgs, '-pass', '2', '-passlogfile', passLogBase];
   appendFlags(secondPass, state.flags);
   secondPass.push(outputPath);
@@ -154,30 +157,37 @@ const shrinkSteps = (
   return {
     warnings,
     steps: [
-      { label: 'pass 1', args: firstPass },
-      { label: 'pass 2', args: secondPass }
+      { label: `${input.name} (pass 1 of 2)`, args: firstPass, durationSec },
+      { label: `${input.name} (pass 2 of 2)`, args: secondPass, durationSec }
     ],
-    cleanup: previewMode ? [] : [{ kind: 'prefix', target: passLogBase }]
+    cleanup: [{ kind: 'prefix', target: passLogBase }]
   };
 };
 
 const convertSteps = (state: WorkflowState, input: ClipMeta, outputPath: string): StepBuildResult => {
   const warnings: string[] = [];
-  const args = ['-y', '-i', input.path];
+  const args = ['-n', '-i', input.path];
 
-  if (state.convert.qualityMode === 'copy') {
+  if (isAudioFormat(state.convert.container)) {
+    const format = audioFormats[state.convert.container];
+    args.push('-map', '0:a:0', '-c:a', format.codec);
+    if (format.bitrate) args.push('-b:a', `${state.convert.audioBitrateKbps}k`);
+  } else if (state.convert.qualityMode === 'copy') {
     args.push('-c', 'copy');
   } else {
     args.push('-c:v', state.convert.videoCodec, '-c:a', state.convert.audioCodec);
-    if (state.convert.qualityMode === 'crf') {
-      args.push('-crf', String(state.convert.crf), '-preset', state.convert.preset);
-    } else {
-      args.push(
-        '-b:v',
-        `${state.convert.videoBitrateKbps}k`,
-        '-b:a',
-        `${state.convert.audioBitrateKbps}k`
-      );
+    if (state.convert.videoCodec === 'libvpx-vp9') args.push(...vp9SpeedArgs);
+    if (state.convert.videoCodec !== 'copy') {
+      if (state.convert.qualityMode === 'crf') {
+        args.push('-crf', String(state.convert.crf));
+        if (state.convert.videoCodec === 'libvpx-vp9') args.push('-b:v', '0');
+        else args.push('-preset', state.convert.preset);
+      } else {
+        args.push('-b:v', `${state.convert.videoBitrateKbps}k`);
+      }
+    }
+    if (state.convert.qualityMode === 'bitrate' && state.convert.audioCodec !== 'copy') {
+      args.push('-b:a', `${state.convert.audioBitrateKbps}k`);
     }
   }
 
@@ -190,8 +200,8 @@ const convertSteps = (state: WorkflowState, input: ClipMeta, outputPath: string)
 
   return {
     warnings,
-    steps: [{ label: 'convert', args }],
-    cleanup: [] as CleanupTarget[]
+    steps: [{ label: input.name, args, durationSec: input.durationSec ?? 0 }],
+    cleanup: []
   };
 };
 
@@ -211,7 +221,7 @@ const validateMerge = (clips: ClipMeta[]) => {
   }
 
   for (const clip of clips.slice(1)) {
-    if (clip.videoCodec !== first.videoCodec) {
+    if (clip.videoCodec !== first.videoCodec || clip.audioCodec !== first.audioCodec) {
       warnings.push('Merge inputs have mixed codecs. FFmpeg may reject -c copy.');
       break;
     }
@@ -220,104 +230,103 @@ const validateMerge = (clips: ClipMeta[]) => {
   return warnings;
 };
 
-const mergeSteps = async (
-  state: WorkflowState,
-  clips: ClipMeta[],
-  outputPath: string,
-  previewMode: boolean
-): Promise<StepBuildResult> => {
-  const warnings = validateMerge(clips);
-  const concatBody = clips.map((clip) => `file '${escapeConcatPath(clip.path)}'`).join('\n');
-  let concatPath = '<concat-list.txt>';
-  const cleanup: CleanupTarget[] = [];
-
-  if (!previewMode) {
-    concatPath = path.join(os.tmpdir(), `ffmpegui-concat-${randomUUID()}.txt`);
-    await fs.writeFile(concatPath, concatBody, 'utf8');
-    cleanup.push({ kind: 'file', target: concatPath });
-  }
-
-  const args = ['-y', '-f', 'concat', '-safe', '0', '-i', concatPath, '-c', 'copy'];
-  appendFlags(args, state.flags);
-  args.push(outputPath);
-
-  return {
-    warnings,
-    steps: [{ label: 'merge', args }],
-    cleanup
-  };
-};
-
 export const buildCommandPreview = async (
   state: WorkflowState,
   executable = 'ffmpeg'
-): Promise<CommandPreview> => {
-  const prepared = await prepareExecution(state, executable, true);
-  return prepared.preview;
-};
+): Promise<CommandPreview> => (await prepareExecution(state, executable, true)).preview;
 
 export const prepareExecution = async (
   state: WorkflowState,
   executable = 'ffmpeg',
   previewMode = false
 ): Promise<PreparedExecution> => {
-  const clips = selectedInputClips(state.clips);
+  const steps: CommandStep[] = [];
+  const cleanup: CleanupTarget[] = [];
+  const finishingSteps = new Map<number, string>();
+  const preview: CommandPreview = { ...emptyCommandPreview, executable, steps };
+  const blocked = (message: string) => ({
+    preview: { ...preview, warnings: [message] }, steps, cleanup, finishingSteps
+  });
 
-  if (clips.length === 0) {
-    return {
-      preview: emptyCommandPreview,
-      steps: [],
-      cleanup: [],
-      totalDurationSec: 0
-    };
+  const { clips } = state;
+  if (!clips.length) return blocked('Add media to get started.');
+  const failed = clips.find((clip) => clip.error);
+  if (failed) return blocked(`Remove or reopen ${failed.name} before running.`);
+  if (state.action === 'merge' && clips.length < 2) return blocked('Add at least two clips to merge.');
+  if (state.action !== 'merge' && clips.length > 1 && state.outputName.trim()) {
+    return blocked('Clear the output name to use each input’s name for the batch.');
   }
-
-  const outputPath = resolveOutputPath(state, clips);
-  const warnings: string[] = [];
-
-  if (!outputPath) {
-    return {
-      preview: {
-        ...emptyCommandPreview,
-        warnings: ['Choose an output directory before running the job.']
-      },
-      steps: [],
-      cleanup: [],
-      totalDurationSec: totalDuration(clips)
-    };
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(state.outputName) || ['.', '..'].includes(state.outputName.trim())) {
+    return blocked('Enter a file name without folder separators or reserved characters.');
   }
-
-  let result: StepBuildResult = {
-    warnings: [],
-    steps: [],
-    cleanup: []
-  };
-
+  if (state.action === 'split') {
+    const problem = splitValidation(state);
+    return problem ? blocked(problem) : prepareSplit(state, executable, previewMode);
+  }
   if (state.action === 'shrink') {
-    result = shrinkSteps(state, clips[0], outputPath, previewMode);
-  } else if (state.action === 'convert') {
-    result = convertSteps(state, clips[0], outputPath);
-  } else if (clips.length >= 2) {
-    result = await mergeSteps(state, clips, outputPath, previewMode);
-  } else {
-    warnings.push('Select at least two clips for lossless merge.');
+    if (!Number.isFinite(state.shrink.targetSizeMb) || state.shrink.targetSizeMb < 1) {
+      return blocked('Enter a target size of at least 1 MB.');
+    }
+    if (!clips.every((clip) => clip.hasVideo)) return blocked('Shrink requires video in every input.');
+    if (state.shrink.container === 'webm' && state.shrink.videoCodec !== 'libvpx-vp9') {
+      return blocked('Choose VP9 for WebM.');
+    }
+    if (state.shrink.container === 'mp4' && state.shrink.videoCodec === 'libvpx-vp9') {
+      return blocked('Choose MKV or WebM for VP9.');
+    }
+  }
+  if (state.action === 'convert') {
+    const audio = isAudioFormat(state.convert.container);
+    if (!clips.every((clip) => audio ? clip.audioCodec : clip.hasVideo)) {
+      return blocked(audio ? 'Choose inputs that all have audio.' : 'Choose an audio format for audio-only files.');
+    }
+  }
+  if (state.action === 'merge') {
+    if (clips.some((clip) => clip.hasVideo !== clips[0].hasVideo)) {
+      return blocked('Select either video clips or audio clips to merge.');
+    }
+    const [mismatch] = validateMerge(clips);
+    if (mismatch) return blocked(mismatch);
   }
 
-  warnings.push(...result.warnings);
+  const warnings = new Set<string>();
+  const reserved = new Set(clips.map((clip) => pathKey(clip.path)));
+  let setup = '';
 
-  const preview: CommandPreview = {
-    executable,
-    outputPath,
-    display: buildDisplay(executable, result.steps),
-    warnings,
-    steps: result.steps
-  };
-
+  if (state.action === 'merge') {
+    const outputPath = resolveOutputPath(state, clips[0], reserved, state.merge.container, 'merged');
+    const concatPath = path.join(os.tmpdir(), `namistack-concat-${randomUUID()}.txt`);
+    const concatBody = clips.map((clip) => `file '${escapeConcatPath(clip.path.replace(/\\/g, '/'))}'`).join('\n');
+    if (!previewMode) await fs.writeFile(concatPath, concatBody, 'utf8');
+    setup = `[System.IO.File]::WriteAllText(${quote(concatPath)}, ${quote(concatBody)}, [System.Text.UTF8Encoding]::new($false))`;
+    cleanup.push({ kind: 'file', target: concatPath });
+    const args = ['-n', '-f', 'concat', '-safe', '0', '-i', concatPath, '-c', 'copy'];
+    appendFlags(args, state.flags);
+    steps.push({ label: 'Merge clips', args: [...args, outputPath], durationSec: totalDuration(clips) });
+    finishingSteps.set(0, outputPath);
+  } else {
+    for (const clip of clips) {
+      const output = resolveOutputPath(state, clip, reserved, state[state.action].container,
+        state.action === 'shrink' ? 'shrunk' : 'converted');
+      const result = state.action === 'shrink'
+        ? shrinkSteps(state, clip, output)
+        : convertSteps(state, clip, output);
+      steps.push(...result.steps);
+      cleanup.push(...result.cleanup);
+      finishingSteps.set(steps.length - 1, output);
+      for (const warning of result.warnings) warnings.add(warning);
+    }
+  }
   return {
-    preview,
-    steps: result.steps,
-    cleanup: result.cleanup,
-    totalDurationSec: state.action === 'merge' ? totalDuration(clips) : clips[0].durationSec ?? totalDuration(clips)
+    preview: {
+      ...preview,
+      outputPaths: [...finishingSteps.values()],
+      display: buildDisplay(executable, steps, setup, cleanup),
+      warnings: [...warnings]
+    },
+    steps,
+    cleanup,
+    finishingSteps
   };
 };
 
@@ -325,8 +334,8 @@ export const cleanupArtifacts = async (targets: CleanupTarget[]) => {
   await Promise.all(
     targets.map(async (target) => {
       try {
-        if (target.kind === 'file') {
-          await fs.rm(target.target, { force: true });
+        if (target.kind !== 'prefix') {
+          await fs.rm(target.target, { force: true, recursive: target.kind === 'directory' });
           return;
         }
 

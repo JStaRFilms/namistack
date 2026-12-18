@@ -32,12 +32,12 @@ export const FlagsPanel = ({
     .slice(0, 80);
 
   return (
-    <section className="border border-border bg-surface p-4">
-      <div className="border-b border-border pb-3">
-        <p className="text-[11px] uppercase tracking-[0.24em] text-muted">Advanced Flags</p>
+    <div className="mt-3">
+      <div className="border-b pb-3">
         <input
-          className="mt-3 w-full border border-border bg-background px-3 py-2 text-sm outline-none transition focus:border-primary"
-          placeholder="Search ffmpeg flags"
+          className="field"
+          aria-label="Search FFmpeg flags"
+          placeholder="Search FFmpeg flags"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
@@ -74,6 +74,6 @@ export const FlagsPanel = ({
           );
         })}
       </div>
-    </section>
+    </div>
   );
 };

@@ -20,19 +20,12 @@ export const SettingsPanel = ({
   onBrowse,
   onSave
 }: SettingsPanelProps) => (
-  <section className="border border-border bg-surface p-4">
-    <div className="border-b border-border pb-3">
-      <p className="text-[11px] uppercase tracking-[0.24em] text-muted">FFmpeg Settings</p>
-      <p className="mt-2 text-sm text-muted">
-        Auto-detect from PATH and common folders works by default. Add manual paths only if detection misses.
-      </p>
-    </div>
-
-    <div className="mt-4 space-y-4">
+  <div className="mt-4 space-y-4">
       <div className="grid gap-2">
-        <label className="text-[11px] uppercase tracking-[0.22em] text-muted">FFmpeg Path</label>
+        <label htmlFor="ffmpeg-path" className="text-sm font-medium">FFmpeg path</label>
         <div className="flex gap-2">
           <input
+            id="ffmpeg-path"
             className={inputClassName}
             placeholder="Leave blank for auto-detect"
             value={settings.ffmpegPath}
@@ -49,9 +42,10 @@ export const SettingsPanel = ({
       </div>
 
       <div className="grid gap-2">
-        <label className="text-[11px] uppercase tracking-[0.22em] text-muted">FFprobe Path</label>
+        <label htmlFor="ffprobe-path" className="text-sm font-medium">FFprobe path</label>
         <div className="flex gap-2">
           <input
+            id="ffprobe-path"
             className={inputClassName}
             placeholder="Leave blank for auto-detect"
             value={settings.ffprobePath}
@@ -74,11 +68,11 @@ export const SettingsPanel = ({
         </div>
         <div className="flex items-center justify-between">
           <span>Resolved FFmpeg</span>
-          <span className="max-w-[190px] text-right">{capabilities?.ffmpegPath ?? 'Not found'}</span>
+          <span className="max-w-[190px] break-all text-right">{capabilities?.ffmpegPath ?? 'Not found'}</span>
         </div>
         <div className="flex items-center justify-between">
           <span>Resolved FFprobe</span>
-          <span className="max-w-[190px] text-right">{capabilities?.ffprobePath ?? 'Not found'}</span>
+          <span className="max-w-[190px] break-all text-right">{capabilities?.ffprobePath ?? 'Not found'}</span>
         </div>
       </div>
 
@@ -90,6 +84,5 @@ export const SettingsPanel = ({
       >
         {saving ? 'Saving...' : 'Save Settings'}
       </button>
-    </div>
-  </section>
+  </div>
 );

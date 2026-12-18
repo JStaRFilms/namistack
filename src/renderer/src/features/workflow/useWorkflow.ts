@@ -18,11 +18,7 @@ import type {
   ShrinkSettings,
   WorkflowState
 } from '../../../../shared/types';
-
-const dirname = (filePath: string) => {
-  const slash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
-  return slash >= 0 ? filePath.slice(0, slash) : '';
-};
+import { isAudioFormat } from '../../../../shared/types';
 
 const nextWorkflowAfterClips = (current: WorkflowState, clips: ClipMeta[]): WorkflowState => {
   if (clips.length === 0) return current;
@@ -38,15 +34,19 @@ const nextWorkflowAfterClips = (current: WorkflowState, clips: ClipMeta[]): Work
     }
   }
 
-  const outputDirectory = current.outputDirectory || dirname(mergedClips[0].path);
+  const audioOnlyInput = mergedClips.some((clip) => !clip.hasVideo && !clip.error);
   return {
     ...current,
     clips: mergedClips,
-    outputDirectory
+    outputName: current.action !== 'merge' && mergedClips.length > 1 ? '' : current.outputName,
+    convert: audioOnlyInput && !isAudioFormat(current.convert.container)
+      ? { ...current.convert, container: 'mp3' }
+      : current.convert,
+    merge: audioOnlyInput && current.merge.container === 'mp4' ? { container: 'mka' } : current.merge
   };
 };
 
-export const useWorkflow = () => {
+export const useWorkflow = (quick: boolean) => {
   const [workflow, setWorkflow] = useState<WorkflowState>(defaultWorkflowState);
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [capabilities, setCapabilities] = useState<FfmpegCapabilities | null>(null);
@@ -83,15 +83,63 @@ export const useWorkflow = () => {
   }, []);
 
   useEffect(() => {
-    const unsubscribe = window.ffmpegUI.onJobUpdate((snapshot) => {
-      startTransition(() => {
-        setJob(snapshot);
-        setBusy((current) => ({ ...current, run: snapshot.status === 'running' }));
-      });
+    let current = true;
+    const applyJob = (snapshot: JobSnapshot) => {
+      setJob(snapshot);
+      setBusy((previous) => ({ ...previous, run: snapshot.status === 'running' }));
+    };
+    const unsubscribe = window.ffmpegUI.onJobUpdate(applyJob);
+    void window.ffmpegUI.loadJob().then((snapshot) => {
+      if (current) applyJob(snapshot);
     });
-
-    return unsubscribe;
+    return () => {
+      current = false;
+      unsubscribe();
+    };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    let queue = Promise.resolve();
+    const receive = () => {
+      queue = queue.then(async () => {
+        if (!active) return;
+        setBusy((current) => ({ ...current, fileDialog: true }));
+        try {
+          if (!quick) {
+            const imports = await window.ffmpegUI.takeWorkbenchImports();
+            if (active && imports.length) setWorkflow((current) => imports.reduce((next, entry) => {
+              const action = entry.action ?? next.action;
+              return nextWorkflowAfterClips({ ...next, action }, entry.clips);
+            }, current));
+            return;
+          }
+          const clips = await window.ffmpegUI.takeExplorerFiles();
+          if (active && clips.length) setWorkflow((current) => {
+            const next = nextWorkflowAfterClips({ ...current, clips: [] }, clips);
+            const inputSizes = clips.flatMap((clip) => clip.hasVideo && clip.sizeBytes ? [clip.sizeBytes] : []);
+            if (inputSizes.length) {
+              const targetSizeMb = Math.max(1, Math.floor(Math.min(...inputSizes) * 0.75 / 1024 ** 2));
+              return { ...next, shrink: { ...next.shrink, targetSizeMb: Math.min(next.shrink.targetSizeMb, targetSizeMb) } };
+            }
+            return next;
+          });
+        } catch (err) {
+          if (active) setError(err instanceof Error ? err.message : 'Failed to open the Explorer selection.');
+        } finally {
+          if (active) setBusy((current) => ({ ...current, fileDialog: false }));
+        }
+      });
+    };
+    const unsubscribe = quick
+      ? window.ffmpegUI.onExplorerFiles(receive)
+      : window.ffmpegUI.onWorkbenchImport(receive);
+    receive();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [quick]);
 
   useEffect(() => {
     if (!capabilities) return;
@@ -131,6 +179,39 @@ export const useWorkflow = () => {
     }
   };
 
+  const openWorkbench = async () => {
+    setError(null);
+    try {
+      await window.ffmpegUI.openWorkbench(workflow.clips);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open NamiStack.');
+    }
+  };
+
+  const removeClip = (path: string) => {
+    setWorkflow((current) => {
+      const clips = current.clips.filter((clip) => clip.path !== path);
+      const merge = clips.some((clip) => !clip.error && !clip.hasVideo) || ['mp4', 'mkv', 'mov'].includes(current.merge.container)
+        ? current.merge : defaultWorkflowState.merge;
+      return { ...current, clips, merge };
+    });
+  };
+
+  const clearClips = () => {
+    setWorkflow((current) => ({ ...current, clips: [], outputName: '', merge: defaultWorkflowState.merge }));
+    setError(null);
+  };
+
+  const moveClip = (index: number, offset: -1 | 1) => {
+    setWorkflow((current) => {
+      const destination = index + offset;
+      if (destination < 0 || destination >= current.clips.length) return current;
+      const clips = [...current.clips];
+      [clips[index], clips[destination]] = [clips[destination], clips[index]];
+      return { ...current, clips };
+    });
+  };
+
   const selectOutputDirectory = async () => {
     const selected = await window.ffmpegUI.selectOutputDirectory();
     if (!selected) return;
@@ -167,7 +248,11 @@ export const useWorkflow = () => {
   };
 
   const setAction = (action: ActionKind) => {
-    setWorkflow((current) => ({ ...current, action }));
+    setWorkflow((current) => ({
+      ...current,
+      action,
+      outputName: action !== 'merge' && current.clips.length > 1 ? '' : current.outputName
+    }));
   };
 
   const updateShrink = (patch: Partial<ShrinkSettings>) => {
@@ -180,6 +265,10 @@ export const useWorkflow = () => {
 
   const updateMerge = (patch: Partial<MergeSettings>) => {
     setWorkflow((current) => ({ ...current, merge: { ...current.merge, ...patch } }));
+  };
+
+  const updateSplit = (patch: Partial<WorkflowState['split']>) => {
+    setWorkflow((current) => ({ ...current, split: { ...current.split, ...patch } }));
   };
 
   const updateOutput = (patch: Partial<Pick<WorkflowState, 'outputDirectory' | 'outputName'>>) => {
@@ -227,14 +316,13 @@ export const useWorkflow = () => {
       const message = err instanceof Error ? err.message : 'FFmpeg run failed.';
       setError(message);
       setJob((current) => ({ ...current, status: 'error', error: message }));
+    } finally {
       setBusy((current) => ({ ...current, run: false }));
     }
   };
 
   const cancelWorkflow = async () => {
-    const snapshot = await window.ffmpegUI.cancelWorkflow();
-    setJob(snapshot);
-    setBusy((current) => ({ ...current, run: false }));
+    await window.ffmpegUI.cancelWorkflow();
   };
 
   return {
@@ -246,11 +334,16 @@ export const useWorkflow = () => {
     error,
     settings,
     openFiles,
+    openWorkbench,
+    removeClip,
+    clearClips,
+    moveClip,
     selectOutputDirectory,
     setAction,
     updateShrink,
     updateConvert,
     updateMerge,
+    updateSplit,
     updateOutput,
     updateSettings,
     browseBinary,

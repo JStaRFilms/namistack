@@ -1,44 +1,46 @@
 import type { JobSnapshot } from '../../../../shared/types';
 
-type JobPanelProps = {
-  job: JobSnapshot;
+const labels: Record<JobSnapshot['status'], string> = {
+  idle: '',
+  running: 'Processing',
+  success: 'Complete',
+  error: 'Failed',
+  cancelled: 'Cancelled'
 };
 
-const statusTone: Record<JobSnapshot['status'], string> = {
-  idle: 'text-muted',
-  running: 'text-primary',
-  success: 'text-emerald-700',
-  error: 'text-rose-700',
-  cancelled: 'text-amber-700'
+export const JobPanel = ({ job }: { job: JobSnapshot }) => {
+  if (job.status === 'idle') return null;
+
+  return (
+    <section className="panel space-y-3">
+      <div className="flex items-center justify-between text-sm" role="status">
+        <h2 className="font-semibold">{labels[job.status]}</h2>
+        <span className="tabular-nums text-muted">{Math.round(job.progress * 100)}%</span>
+      </div>
+      {job.status === 'running' && (
+        <div className="flex justify-between gap-2 text-xs text-muted">
+          <p className="min-w-0 truncate" title={job.currentStep}>{job.currentStep}</p>
+          {Number.parseFloat(job.speed) > 0 && <span className="shrink-0 tabular-nums">{job.speed} speed</span>}
+        </div>
+      )}
+      <progress className="block h-2 w-full overflow-hidden rounded-full accent-primary" max={1} value={job.progress} aria-label="Job progress" />
+      {job.error && <p className="break-words text-sm text-rose-700">{job.error}</p>}
+      {!!job.completedOutputs.length && (
+        <ul className="max-h-44 space-y-2 overflow-y-auto">
+          {job.completedOutputs.map((output) => (
+            <li className="flex items-center gap-2 text-xs" key={output}>
+              <span className="min-w-0 flex-1 truncate" title={output}>{output.split(/[\\/]/).at(-1)}</span>
+              <button type="button" className="button" onClick={() => void window.ffmpegUI.revealOutput(output)}>Show in folder</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!!job.logs.length && (
+        <details className="text-xs text-muted">
+          <summary className="cursor-pointer">FFmpeg log</summary>
+          <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-background p-3 text-[11px]">{job.logs.join('\n')}</pre>
+        </details>
+      )}
+    </section>
+  );
 };
-
-export const JobPanel = ({ job }: JobPanelProps) => (
-  <section className="border border-border bg-surface p-4">
-    <div className="border-b border-border pb-3">
-      <p className="text-[11px] uppercase tracking-[0.24em] text-muted">Job Console</p>
-      <div className="mt-3 flex items-center justify-between text-sm">
-        <span className={`font-semibold uppercase tracking-[0.18em] ${statusTone[job.status]}`}>
-          {job.status}
-        </span>
-        <span className="font-mono text-xs">{Math.round(job.progress * 100)}%</span>
-      </div>
-      <div className="mt-2 h-2 bg-background">
-        <div className="h-full bg-primary transition-all" style={{ width: `${job.progress * 100}%` }} />
-      </div>
-      <div className="mt-3 flex justify-between text-xs text-muted">
-        <span>Speed: {job.speed}</span>
-        <span>Processed: {job.processedSeconds.toFixed(1)}s</span>
-      </div>
-    </div>
-
-    {job.error ? (
-      <div className="mt-4 border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-        {job.error}
-      </div>
-    ) : null}
-
-    <div className="mt-4 max-h-[220px] overflow-y-auto border border-border bg-[#11161c] p-3 font-mono text-[11px] leading-5 text-[#d4d9df]">
-      {job.logs.length === 0 ? 'Logs will stream here when FFmpeg starts.' : job.logs.join('\n')}
-    </div>
-  </section>
-);

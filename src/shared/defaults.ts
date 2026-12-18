@@ -31,13 +31,18 @@ export const defaultWorkflowState: WorkflowState = {
   merge: {
     container: 'mp4'
   },
+  split: {
+    mode: 'exact',
+    durationSeconds: 90,
+    maxSizeMb: null
+  },
   flags: []
 };
 
 export const emptyCommandPreview: CommandPreview = {
   executable: 'ffmpeg',
-  outputPath: null,
-  display: 'ffmpeg',
+  outputPaths: [],
+  display: '',
   warnings: ['Open one or more files to build a command.'],
   steps: []
 };
@@ -48,8 +53,7 @@ export const emptyJobSnapshot: JobSnapshot = {
   processedSeconds: 0,
   speed: '0x',
   logs: [],
-  command: '',
-  outputPath: null,
-  warnings: [],
+  currentStep: '',
+  completedOutputs: [],
   error: null
 };

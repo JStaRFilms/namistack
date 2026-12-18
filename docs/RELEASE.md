@@ -1,58 +1,53 @@
-# NamiStack Release Guide
+# Release NamiStack for Windows
 
-This project uses GitHub Actions to build the Windows portable EXE and publish a GitHub Release.
+The installer gives users the Explorer shortcut and automatic updates. Installed copies check [GitHub Releases](https://github.com/JStaRFilms/namistack/releases) at startup and every six hours, then install downloaded updates when the app closes. **Check for updates** runs the check on demand.
 
-## What The Workflow Does
+Portable users download a new portable EXE for each update. To switch to automatic updates, run the setup EXE once.
 
-The release workflow lives in `.github/workflows/release.yml`.
+## Optional studio signing
 
-When it runs, it:
+NamiStack follows the Windows signing workflow in Takomi Code, the studio's fork of T3 Code. If the studio sets up Azure Artifact Signing, configure the studio's own profile for the NamiStack repository. [Microsoft's signing integration guide](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations)
 
-- checks out the repo
-- installs dependencies with `pnpm`
-- regenerates brand assets
-- builds the Electron app
-- packages a Windows portable EXE
-- uploads the EXE to the GitHub Release for the matching tag
-- uses Node 24-compatible GitHub Actions so the release job stays future-proof
+With none of the signing secrets set, GitHub builds unsigned releases. Installed copies use the installer checksum published by GitHub. Windows may warn about the unsigned downloads. [Microsoft's SmartScreen guide](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 
-## How To Trigger A Release
+1. Use the studio's verified Artifact Signing account and Public Trust certificate profile.
+2. Create or choose a Microsoft Entra service principal. Grant it the **Artifact Signing Certificate Profile Signer** role at the certificate profile scope.
+3. Add these GitHub Actions secrets to `JStaRFilms/namistack`.
 
-### Option 1: Push A Tag
+| Secret | Value |
+| --- | --- |
+| `AZURE_TENANT_ID` | Entra tenant ID |
+| `AZURE_CLIENT_ID` | Entra application ID |
+| `AZURE_CLIENT_SECRET` | Entra client secret value |
+| `AZURE_TRUSTED_SIGNING_ENDPOINT` | Regional HTTPS endpoint for the account |
+| `AZURE_TRUSTED_SIGNING_ACCOUNT_NAME` | Signing account name |
+| `AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME` | Public Trust profile name |
+| `AZURE_TRUSTED_SIGNING_PUBLISHER_NAME` | Full signing certificate subject, exactly as Windows reports it |
 
-This is the simplest path.
+To get the publisher subject, read an EXE signed by the same studio profile.
 
-```bash
-git tag v0.1.1
-git push origin v0.1.1
+```powershell
+(Get-AuthenticodeSignature -LiteralPath '.\studio-signed.exe').SignerCertificate.Subject
 ```
 
-That tag push triggers GitHub Actions automatically.
+Set all seven secrets together. Once signed builds are published, keep signing future releases with the same certificate subject. Installed signed copies use that subject to verify updates and reject unsigned releases. The workflow verifies signatures and timestamps when a signing profile is configured.
 
-### Option 2: Use The GitHub UI
+## Publish an update
 
-You can create the tag in GitHub first, then push it or let your local Git push it.
+1. Set the intended version in `package.json` and commit the release changes.
+2. Run `pnpm typecheck` and `pnpm build`. Smoke-test compression, the Explorer shortcut, and update checks on Windows.
+3. Create an annotated tag on the reviewed commit. Prefix the version with `v` and use the tag message for the public release notes. Push the tag to GitHub.
 
-The important part is that a `v*` tag reaches the remote repository, because that is what triggers the workflow.
-
-## Before Releasing
-
-- Update the version in `package.json` if you want the artifact name to match the release number
-- Run `pnpm typecheck`
-- Run `pnpm build`
-- Confirm the app starts with `pnpm dev`
-
-## Local Portable Build
-
-If you want to make the same portable EXE locally, run:
-
-```bash
-pnpm dist:portable
+```powershell
+$tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
+git tag -a $tag
+git push origin $tag
 ```
 
-That produces a single-file Windows executable in `release/`.
+The release workflow takes the release notes from the tag and uploads the setup EXE, the portable EXE, the setup blockmap, and `latest.yml` to the same public release. Package and tag versions must match. Leave the generated filenames as they are because the update metadata refers to them. [Release workflow](../.github/workflows/release.yml)
 
-## Where To Find The Output
+For the first installer release, download and run the setup EXE. Verify the live update path with the next release by starting the older installed build, checking for updates, closing the app, and confirming that the new version launches afterward.
 
-- GitHub Release asset: `NamiStack-*-Portable.exe`
-- Local portable output: `release/`
+## Build locally
+
+Run `pnpm dist:win` for the installer and portable EXE or `pnpm dist:portable` for the portable EXE alone. Local builds land in `release/` and leave the automatic update feed disabled.

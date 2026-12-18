@@ -5,7 +5,7 @@ import type { OpenFilesResult } from '../../shared/types';
 const mediaFilters = [
   {
     name: 'Media',
-    extensions: ['mp4', 'mov', 'mkv', 'mp3', 'wav', 'avi', 'webm']
+    extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'wmv', 'mpeg', 'mpg', 'mts', 'm2ts', 'mp3', 'wav', 'm4a', 'aac', 'flac', 'opus', 'ogg', 'aif', 'aiff', 'wma']
   }
 ];
 

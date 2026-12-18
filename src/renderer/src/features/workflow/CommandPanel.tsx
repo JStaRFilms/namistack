@@ -1,71 +1,53 @@
+import { useState } from 'react';
 import type { CommandPreview } from '../../../../shared/types';
 
 type CommandPanelProps = {
   preview: CommandPreview;
   busy: boolean;
+  ready: boolean;
+  running: boolean;
+  label: string;
+  showCopy: boolean;
   onRun: () => void;
   onCancel: () => void;
-  running: boolean;
-  onCopy: () => void;
 };
 
-export const CommandPanel = ({
-  preview,
-  busy,
-  onRun,
-  onCancel,
-  running,
-  onCopy
-}: CommandPanelProps) => (
-  <section className="border border-border bg-surface p-4">
-    <div className="border-b border-border pb-3">
-      <p className="text-[11px] uppercase tracking-[0.24em] text-muted">Command Preview</p>
-      <p className="mt-2 text-sm text-muted">Every workflow turns into a copyable FFmpeg command.</p>
-    </div>
+export const CommandPanel = ({ preview, busy, ready, running, label, showCopy, onRun, onCancel }: CommandPanelProps) => {
+  const [feedback, setFeedback] = useState<{ command: string; text: string }>();
 
-    <pre className="mt-4 overflow-x-auto border border-border bg-[#101419] p-4 font-mono text-xs leading-6 text-[#d7f9ef]">
-      {preview.display}
-    </pre>
+  const copy = async () => {
+    try {
+      await window.ffmpegUI.copyCommand(preview.display);
+      setFeedback({ command: preview.display, text: 'Copied' });
+    } catch {
+      setFeedback({ command: preview.display, text: 'Could not copy' });
+    }
+  };
 
-    {preview.outputPath ? (
-      <p className="mt-3 text-xs text-muted">Output: {preview.outputPath}</p>
-    ) : null}
-
-    {preview.warnings.length > 0 ? (
-      <div className="mt-4 space-y-2">
-        {preview.warnings.map((warning) => (
-          <div key={warning} className="border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-            {warning}
-          </div>
-        ))}
+  return (
+    <section className="panel space-y-3">
+      {preview.outputPaths.length === 1 && (
+        <p className="break-all text-xs text-muted" title={preview.outputPaths[0]}>{preview.outputPaths[0]}</p>
+      )}
+      {preview.outputPaths.length > 1 && (
+        <p className="text-sm text-muted">{preview.outputPaths.length} separate output files</p>
+      )}
+      {preview.warnings.length > 0 && (
+        <ul className="space-y-1 text-sm text-muted" aria-live="polite">
+          {preview.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button className="button button-primary" type="button" disabled={busy || !ready || !preview.steps.length || running} onClick={onRun}>
+          {running ? 'Running…' : label}
+        </button>
+        {running && <button className="button" type="button" onClick={onCancel}>Cancel</button>}
+        {showCopy && (
+          <button className="button" type="button" disabled={busy || !preview.steps.length} onClick={copy}>
+            {feedback?.command === preview.display ? feedback.text : 'Copy command'}
+          </button>
+        )}
       </div>
-    ) : null}
-
-    <div className="mt-4 flex gap-2">
-      <button
-        className="border border-border bg-background px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
-        disabled={preview.steps.length === 0}
-        onClick={onCopy}
-        type="button"
-      >
-        Copy
-      </button>
-      <button
-        className="flex-1 border border-primary bg-primary px-3 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
-        disabled={busy || preview.steps.length === 0 || running}
-        onClick={onRun}
-        type="button"
-      >
-        {running ? 'Running...' : busy ? 'Building...' : 'Run FFmpeg'}
-      </button>
-      <button
-        className="border border-border bg-background px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
-        disabled={!running}
-        onClick={onCancel}
-        type="button"
-      >
-        Cancel
-      </button>
-    </div>
-  </section>
-);
+    </section>
+  );
+};

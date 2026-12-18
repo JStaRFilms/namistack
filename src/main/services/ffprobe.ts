@@ -9,10 +9,14 @@ type FfprobeStream = {
   width?: number;
   height?: number;
   duration?: string;
+  start_time?: string;
+  disposition?: { attached_pic?: number };
+  tags?: { DURATION?: string };
 };
 
 type FfprobeFormat = {
   duration?: string;
+  start_time?: string;
   size?: string;
 };
 
@@ -46,6 +50,13 @@ const parseNumber = (value?: string) => {
   if (!value) return null;
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : null;
+};
+
+const parseDurationTag = (value?: string) => {
+  const match = /^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$/.exec(value ?? '');
+  if (!match) return undefined;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
 };
 
 const parseSize = (value?: string) => {
@@ -83,13 +94,15 @@ const runFfprobe = async (filePath: string) => {
   });
 };
 
-const buildErrorClip = (filePath: string, message: string): ClipMeta => ({
+export const buildErrorClip = (filePath: string, message: string): ClipMeta => ({
   path: filePath,
   name: basename(filePath),
   durationSec: null,
   durationLabel: '-',
   resolution: '-',
   videoCodec: '-',
+  audioCodec: null,
+  hasVideo: false,
   sizeBytes: null,
   sizeLabel: '-',
   error: message
@@ -101,8 +114,16 @@ export const probeMedia = async (filePath: string): Promise<ClipMeta> => {
     const parsed = JSON.parse(output) as FfprobeOutput;
     const streams = parsed.streams ?? [];
     const format = parsed.format ?? {};
-    const videoStream = streams.find((stream) => stream.codec_type === 'video');
-    const durationSec = parseNumber(format.duration) ?? parseNumber(videoStream?.duration);
+    const videoStream = streams.find(
+      (stream) => stream.codec_type === 'video' && !stream.disposition?.attached_pic
+    );
+    const audioStream = streams.find((stream) => stream.codec_type === 'audio');
+    if (!videoStream && !audioStream) return buildErrorClip(filePath, 'No video or audio stream found.');
+    const durationSec =
+      parseNumber(format.duration) ?? parseNumber(videoStream?.duration ?? audioStream?.duration);
+    const videoDuration = parseNumber(videoStream?.duration);
+    const videoStart = parseNumber(videoStream?.start_time) ?? 0;
+    const fileStart = parseNumber(format.start_time) ?? 0;
     const sizeBytes = parseSize(format.size);
     const resolution =
       videoStream?.width && videoStream?.height ? `${videoStream.width}x${videoStream.height}` : '-';
@@ -111,9 +132,14 @@ export const probeMedia = async (filePath: string): Promise<ClipMeta> => {
       path: filePath,
       name: basename(filePath),
       durationSec,
+      videoDurationSec: videoDuration !== null && videoDuration > 0
+        ? videoDuration + Math.max(0, videoStart - fileStart)
+        : parseDurationTag(videoStream?.tags?.DURATION),
       durationLabel: formatDuration(durationSec),
       resolution,
       videoCodec: videoStream?.codec_name ?? '-',
+      audioCodec: audioStream?.codec_name ?? null,
+      hasVideo: Boolean(videoStream),
       sizeBytes,
       sizeLabel: formatBytes(sizeBytes),
       error: null

@@ -1,9 +1,10 @@
 import { BrowserWindow } from 'electron';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
-import type { JobSnapshot, WorkflowState } from '../../shared/types';
+import type { CommandStep, JobSnapshot, WorkflowState } from '../../shared/types';
 import { emptyJobSnapshot } from '../../shared/defaults';
 import { cleanupArtifacts, prepareExecution } from './command-builder';
 import { loadCapabilities } from './ffmpeg';
+import { runSplitStep } from './split';
 
 const JOB_UPDATE_CHANNEL = 'job:update';
 
@@ -14,10 +15,11 @@ type ActiveJob = {
 };
 
 let activeJob: ActiveJob | null = null;
+let running = false;
 
 const emitJobUpdate = (snapshot: JobSnapshot) => {
   for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send(JOB_UPDATE_CHANNEL, snapshot);
+    if (!window.webContents.isDestroyed()) window.webContents.send(JOB_UPDATE_CHANNEL, snapshot);
   }
 };
 
@@ -39,9 +41,10 @@ const parseProgress = (
 
   if (key === 'out_time_ms') {
     const seconds = Number(rawValue) / 1_000_000;
-    const stepRatio = totalDurationSec > 0 ? Math.min(seconds / totalDurationSec, 1) : 0;
+    if (!Number.isFinite(seconds)) return snapshot;
+    const stepRatio = totalDurationSec > 0 ? Math.max(0, Math.min(seconds / totalDurationSec, 1)) : 0;
     const progress = Math.min((completedSteps + stepRatio) / Math.max(totalSteps, 1), 1);
-    return { ...snapshot, processedSeconds: seconds, progress };
+    return { ...snapshot, processedSeconds: seconds, progress: Math.max(snapshot.progress, progress) };
   }
 
   if (key === 'speed') {
@@ -53,13 +56,12 @@ const parseProgress = (
 
 const runStep = async (
   executable: string,
-  stepArgs: string[],
-  totalDurationSec: number,
+  step: CommandStep,
   stepIndex: number,
   stepCount: number
 ) =>
-  new Promise<void>((resolve, reject) => {
-    const args = ['-progress', 'pipe:1', '-nostats', ...stepArgs];
+  new Promise<number>((resolve, reject) => {
+    const args = ['-progress', 'pipe:1', '-nostats', '-nostdin', ...step.args];
     const proc = spawn(executable, args, { windowsHide: true });
 
     if (!activeJob) {
@@ -71,13 +73,16 @@ const runStep = async (
     activeJob.process = proc;
     activeJob.snapshot = {
       ...activeJob.snapshot,
-      command: `${executable} ${args.join(' ')}`,
+      currentStep: step.label,
+      progress: Math.max(activeJob.snapshot.progress, stepIndex / stepCount),
+      processedSeconds: 0,
       status: 'running'
     };
     emitJobUpdate(activeJob.snapshot);
 
     let stdoutBuffer = '';
     let stderrBuffer = '';
+    let videoFrames = 0;
 
     proc.stdout.on('data', (chunk) => {
       stdoutBuffer += chunk.toString();
@@ -87,7 +92,8 @@ const runStep = async (
       if (!activeJob) return;
 
       for (const line of lines) {
-        activeJob.snapshot = parseProgress(activeJob.snapshot, line, totalDurationSec, stepIndex, stepCount);
+        if (line.startsWith('frame=')) videoFrames = Number(line.slice('frame='.length)) || 0;
+        activeJob.snapshot = parseProgress(activeJob.snapshot, line, step.durationSec, stepIndex, stepCount);
       }
 
       emitJobUpdate(activeJob.snapshot);
@@ -112,40 +118,43 @@ const runStep = async (
     });
 
     proc.on('close', (code) => {
+      if (activeJob?.process === proc) activeJob.process = null;
       if (activeJob?.cancelled) {
-        resolve();
+        resolve(videoFrames);
         return;
       }
 
       if (code === 0) {
-        resolve();
+        resolve(videoFrames);
         return;
       }
 
-      reject(new Error(stderrBuffer || `FFmpeg exited with code ${code}`));
+      reject(new Error([step.label, stderrBuffer || activeJob?.snapshot.logs.at(-1) || `FFmpeg exited with code ${code}`].join(': ')));
     });
   });
 
 export const getJobSnapshot = () => activeJob?.snapshot ?? emptyJobSnapshot;
 
 export const cancelActiveJob = () => {
-  if (!activeJob?.process) return false;
+  if (activeJob?.snapshot.status !== 'running') return false;
   activeJob.cancelled = true;
-  activeJob.process.kill();
-  activeJob.snapshot = {
-    ...activeJob.snapshot,
-    status: 'cancelled',
-    error: 'Cancelled by user.'
-  };
-  emitJobUpdate(activeJob.snapshot);
+  activeJob.process?.kill();
   return true;
 };
 
 export const runWorkflowJob = async (state: WorkflowState) => {
-  if (activeJob?.snapshot.status === 'running') {
+  if (running) {
     throw new Error('A job is already running.');
   }
+  running = true;
+  try {
+    return await executeWorkflowJob(state);
+  } finally {
+    running = false;
+  }
+};
 
+const executeWorkflowJob = async (state: WorkflowState) => {
   const capabilities = await loadCapabilities();
   if (capabilities.status !== 'ready' || !capabilities.ffmpegPath) {
     throw new Error('FFmpeg was not found on PATH.');
@@ -156,64 +165,75 @@ export const runWorkflowJob = async (state: WorkflowState) => {
     throw new Error(prepared.preview.warnings[0] ?? 'No FFmpeg command could be created.');
   }
 
-  activeJob = {
+  const job: ActiveJob = {
     process: null,
     cancelled: false,
     snapshot: {
       ...emptyJobSnapshot,
-      status: 'running',
-      warnings: prepared.preview.warnings,
-      outputPath: prepared.preview.outputPath,
-      command: prepared.preview.display
+      status: 'running'
     }
   };
-  emitJobUpdate(activeJob.snapshot);
+  activeJob = job;
+  emitJobUpdate(job.snapshot);
+
+  const recordOutput = (file: string) => {
+    job.snapshot = {
+      ...job.snapshot,
+      completedOutputs: [...job.snapshot.completedOutputs, file]
+    };
+    emitJobUpdate(job.snapshot);
+  };
 
   try {
     for (const [index, step] of prepared.steps.entries()) {
-      if (activeJob?.cancelled) {
+      if (job.cancelled) {
         break;
       }
 
-      await runStep(
-        capabilities.ffmpegPath,
-        step.args,
-        prepared.totalDurationSec,
-        index,
-        prepared.steps.length
-      );
+      const splitOutput = prepared.splitOutputs?.get(index);
+      if (splitOutput) {
+        const executable = capabilities.ffmpegPath;
+        await runSplitStep(
+          step, splitOutput,
+          (part) => runStep(executable, part, index, prepared.steps.length),
+          () => job.cancelled,
+          recordOutput
+        );
+        continue;
+      }
+
+      await runStep(capabilities.ffmpegPath, step, index, prepared.steps.length);
+      const output = prepared.finishingSteps.get(index);
+      if (output && !job.cancelled) recordOutput(output);
     }
 
-    if (!activeJob.cancelled) {
-      activeJob.snapshot = {
-        ...activeJob.snapshot,
+    if (job.cancelled) {
+      job.snapshot = { ...job.snapshot, status: 'cancelled' };
+    } else {
+      job.snapshot = {
+        ...job.snapshot,
         status: 'success',
         progress: 1,
         error: null
       };
-      emitJobUpdate(activeJob.snapshot);
     }
   } catch (error) {
-    if (activeJob && !activeJob.cancelled) {
-      activeJob.snapshot = {
-        ...activeJob.snapshot,
+    if (job.cancelled) {
+      job.snapshot = { ...job.snapshot, status: 'cancelled' };
+    } else {
+      job.snapshot = {
+        ...job.snapshot,
         status: 'error',
         error: error instanceof Error ? error.message : 'FFmpeg job failed.'
       };
-      emitJobUpdate(activeJob.snapshot);
     }
-    throw error;
   } finally {
     await cleanupArtifacts(prepared.cleanup);
-    activeJob = activeJob
-      ? {
-          ...activeJob,
-          process: null
-        }
-      : null;
+    job.process = null;
+    emitJobUpdate(job.snapshot);
   }
 
-  return getJobSnapshot();
+  return job.snapshot;
 };
 
 export const jobUpdateChannel = JOB_UPDATE_CHANNEL;

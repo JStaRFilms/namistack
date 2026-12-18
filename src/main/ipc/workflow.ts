@@ -1,4 +1,4 @@
-import { dialog, ipcMain } from 'electron';
+import { clipboard, dialog, ipcMain, shell } from 'electron';
 import type { AppSettings, WorkflowState } from '../../shared/types';
 import { buildCommandPreview } from '../services/command-builder';
 import { clearCapabilitiesCache, loadCapabilities } from '../services/ffmpeg';
@@ -30,6 +30,11 @@ export const registerWorkflowHandlers = () => {
 
   ipcMain.handle('ffmpeg:run', async (_event, state: WorkflowState) => {
     return runWorkflowJob(state);
+  });
+  ipcMain.handle('ffmpeg:job', () => getJobSnapshot());
+  ipcMain.handle('clipboard:copy-command', (_event, command: string) => clipboard.writeText(command));
+  ipcMain.handle('media:reveal-output', (_event, path: string) => {
+    if (getJobSnapshot().completedOutputs.includes(path)) shell.showItemInFolder(path);
   });
 
   ipcMain.handle('ffmpeg:cancel', async () => {

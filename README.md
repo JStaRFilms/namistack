@@ -1,31 +1,28 @@
 # NamiStack
 
-NamiStack is a desktop FFmpeg workbench for Windows. It gives you a visual way to open media files, choose actions like shrink, convert, or merge, and run FFmpeg without memorizing a wall of flags.
+NamiStack is a Windows app for compressing, converting, merging, and splitting media with FFmpeg.
 
-![NamiStack full UI](assets/screenshots/full-ui.png)
+## Download for Windows
 
-## What It Does
+[Download the latest release](https://github.com/JStaRFilms/namistack/releases/latest).
 
-- Open one or many media files with a native file picker
-- Inspect basic media metadata with `ffprobe`
-- Shrink clips to a target size
-- Convert clips to another format
-- Merge multiple clips into one lossless output
-- Toggle common FFmpeg flags with a searchable UI
-- Preview the exact command before running it
-- Watch progress and logs while jobs run
-- Auto-detect FFmpeg/FFprobe from PATH or common Windows install locations
-- Override FFmpeg paths manually in Settings if needed
+- **Setup EXE:** Installs NamiStack, adds the Explorer actions, and enables automatic updates.
+- **Portable EXE:** Runs without installation. Download a new copy when you want to update.
 
-## Demo
+Both builds need [FFmpeg and FFprobe](https://ffmpeg.org/download.html#build-windows). If NamiStack can't find them on PATH, point it to the EXEs in **Settings**. Unsigned builds may show a Windows SmartScreen warning.
 
-**Shrink a clip** — pick a file, set a target size, preview the command, run it.
+## Work with media
 
-![Shrink workflow](assets/screenshots/shrink-clip.gif)
+- **Work from Explorer.** Right-click a video and open the **NamiStack** menu to compress, convert, or split it. For audio files, choose **Convert with NamiStack**. On Windows 11, look under **Show more options**. To compress a batch, select all the videos and choose **Send to > Compress with NamiStack**. **Open NamiStack** carries the popup's selection into the workbench.
+- **Manage your list.** Add media, remove individual files, or use **Clear list** before starting another job.
+- **Merge in order.** Use the up and down buttons to put compatible clips in playback order, then choose **Merge clips**. The top clip plays first.
+- **Split by duration.** Choose **Exact duration** for MP4 parts with an optional maximum size per part. Choose **Lossless** to copy the original streams into MKV parts, with cuts at existing keyframes.
+- **Convert video or audio.** Choose MP3, M4A, WAV, FLAC, or Opus to convert audio files or extract audio from a video.
+- **Reuse a command.** For Shrink, Convert, and Merge, choose **Copy command** to put the PowerShell command on the clipboard.
 
-**Advanced flags** — toggle common FFmpeg options with a searchable UI.
+Shrink and Convert create one file per input. If a name already exists, NamiStack adds a number to the new filename. Use **Show in folder** to find each completed file.
 
-![Advanced flags](assets/screenshots/advanced-flags.gif)
+For example, open a seven-minute video in **Split video**, choose **Exact duration**, set **Minutes** to `1`, **Seconds** to `30`, and **Maximum size per part (MB)** to `15`. You'll get four 90-second MP4s and a 60-second tail. If a part can't fit under the cap, NamiStack reports the failure rather than saving an oversized part.
 
 ## Tech Stack
 
@@ -39,7 +36,7 @@ NamiStack is a desktop FFmpeg workbench for Windows. It gives you a visual way t
 
 - Windows 10 or newer
 - `ffmpeg.exe` and `ffprobe.exe` available on PATH, or set manually inside the app
-- `pnpm`
+- `pnpm` for development
 
 ## Getting Started
 
@@ -83,16 +80,10 @@ pnpm dist:portable
 
 NamiStack tries to detect FFmpeg and FFprobe automatically. If that fails, open the Settings panel and point it at the right paths.
 
-![FFmpeg settings](assets/screenshots/ffmpeg-settings.png)
-
 - `ffmpeg.exe`
 - `ffprobe.exe`
 
 It will remember those paths locally.
-
-## Project Branding
-
-The name `NamiStack` comes from the Japanese word `nami` (`波`), meaning wave. It fits the media-processing theme without feeling overdesigned.
 
 ## Repository Layout
 
@@ -113,8 +104,6 @@ Windows packaging is configured in `package.json` with:
 
 Build artifacts are written to `release/`.
 
-For the GitHub Actions release flow, see `docs/RELEASE.md`.
+See the [release and signing guide](docs/RELEASE.md) to publish an update.
 
-## Status
-
-The core FFmpeg workflow is implemented and the app is ready for packaging and release.
+Copyright © J Star Film Studios.
